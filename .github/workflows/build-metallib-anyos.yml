@@ -1,0 +1,36 @@
+name: build-metallib-anyos
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'engine commit to build metallib from'
+        required: true
+        default: '434962ee740b7efcea334c1ed9ee796ed973b229'
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: pin oldest available Xcode
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null
+          XC=$(ls -d /Applications/Xcode_1[4-6]*.app 2>/dev/null | sort -V | head -1)
+          if [ -z "$XC" ]; then XC=$(ls -d /Applications/Xcode*.app | sort -V | head -1); fi
+          echo "USING_XCODE=$XC" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "DEVELOPER_DIR=$XC" >> "$GITHUB_ENV"
+      - name: toolchain proof
+        run: xcodebuild -version | head -2; xcrun --find metal; xcrun metal --version 2>&1 | head -2
+      - name: build metallib
+        run: ./tools/build-mlx-metallib.sh
+      - name: show output
+        run: ls -la .build-worker/release/ | head -8; cat .build-worker/release/mlx.metallib.fingerprint
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metallib-oldxcode-${{ matrix.os }}
+          path: .build-worker/release/mlx.metallib*
