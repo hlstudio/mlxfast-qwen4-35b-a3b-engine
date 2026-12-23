@@ -1,0 +1,31 @@
+name: resolve-swiftpm-cache
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'engine commit to resolve deps from'
+        required: true
+        default: '434962ee740b7efcea334c1ed9ee796ed973b229'
+jobs:
+  resolve:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: resolve deps
+        run: swift package resolve
+      - name: list cache
+        run: ls "$HOME/Library/Caches/org.swift.swiftpm/repositories/" && du -sh "$HOME/Library/Caches/org.swift.swiftpm/repositories/"
+      - name: tar cache
+        run: tar -czf "swiftpm-cache-${{ matrix.os }}.tar.gz" -C "$HOME/Library/Caches/org.swift.swiftpm" repositories
+      - name: show tar
+        run: ls -la swiftpm-cache-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swiftpm-cache-${{ matrix.os }}
+          path: swiftpm-cache-${{ matrix.os }}.tar.gz
