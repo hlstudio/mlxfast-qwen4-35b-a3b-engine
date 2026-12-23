@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest]
+        os: [macos-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,5 +32,5 @@ jobs:
         run: ls -la .build-worker/release/ | head -8; cat .build-worker/release/mlx.metallib.fingerprint
       - uses: actions/upload-artifact@v4
         with:
-          name: metallib-oldxcode
+          name: metallib-oldxcode-${{ matrix.os }}
           path: .build-worker/release/mlx.metallib*
