@@ -215,6 +215,19 @@ struct HcdLoadWords {
 		}) ?? false
 	}
 
+	/// `checkDeal` on the banks of every mixer behind the one of `preCheck`: if one differs, neither launch serves any.
+	static func checkDeals(_ mixers: [Qwen4ExpGatedResidual]) {
+		let (serves, mode) = lock.withLock { (dealServes, jointMode) }
+		guard serves else { return }
+		let wrong: Int? = mixers.firstIndex { mixer in
+			guard let inject = mixer.blockInjectWeight, let d = bank(mixer.inputMixWeightDown, outputs: 256), let i = bank(inject, outputs: 4) else { return true }
+			return !checkDeal(down: d, inject: i, mode: mode)
+		}
+		if wrong != nil { lock.withLock { dealServes = false } }
+		let text: String = wrong.map { "mixer \($0) differs, off" } ?? "bit-exact on \(mixers.count) mixers, serves"
+		FileHandle.standardError.write(Data("[qwen4-hc-down-inject] tiles dealt evenly: \(text)\n".utf8))
+	}
+
 	private struct ResidentEntry {
 		let down: QuantizedLinear
 		let inject: QuantizedLinear

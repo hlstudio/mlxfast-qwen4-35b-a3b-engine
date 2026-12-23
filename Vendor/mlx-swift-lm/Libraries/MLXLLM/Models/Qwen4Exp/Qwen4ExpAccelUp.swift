@@ -217,6 +217,13 @@ enum Qwen4ExpAccelUp {
 			return plan
 		}
 
+		/// `shorter` at 104 rows in a whole number of threadgroups a core. `DARKBLOOM_QWEN4_DEAL_UP_104=0`: 256. Same checks.
+		func dealt() -> Plan? {
+			guard near, width == 104, tile.together == 8, let made = Qwen4ExpCoreDeal.groups(.up, rows: width, tiles: (width + tile.rows - 1) / tile.rows * (Qwen4ExpAccelUp.n / tile.columns), today: 256, memory: 4 * tile.rows * tile.columns),
+				let kernel = Qwen4ExpAccelUp.dealtKernel(made, blocks: (width + tile.rows - 1) / tile.rows) else { return nil }
+			return makePlan(rows: width, tables: tables, single: true, tile: tile, together: kernel, dealt: made)
+		}
+
 		/// `a`: combined, the up bank's weight, scales and biases, the normed streams, act; as the present up kernels take them.
 		func callAsFunction(_ a: [MLXArray]) -> [MLXArray]? { run(a, main) }
 
@@ -294,7 +301,8 @@ enum Qwen4ExpAccelUp {
 	}
 
 	static func makePlan(
-		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil, warm: Bool = false
+		rows w: Int, tables: Tables, single: Bool = false, tile: Tile = .small, together: MLXFast.MLXFastKernel? = nil, warm: Bool = false,
+		dealt: Qwen4ExpCoreDeal.Groups? = nil
 	) -> Plan? {
 		guard enabled, widths.contains(w) else { return nil }
 		guard w >= tile.rows else { return nil }
@@ -311,7 +319,7 @@ enum Qwen4ExpAccelUp {
 			if several {
 				return (together ?? togetherKernel).prepare(
 					template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", probe), ("ALL", all)],
-					grid: togetherGrid(w, tile), threadGroup: (32 * tile.together, 1, 1),
+					grid: dealt?.threads ?? togetherGrid(w, tile), threadGroup: (32 * (dealt?.slots ?? tile.together), 1, 1),
 					outputShapes: [[1, w, 2048], [1, w, 4]], outputDTypes: [.bfloat16, .bfloat16])
 			}
 			return (single ? singleKernel : mainKernel).prepare(
@@ -322,7 +330,7 @@ enum Qwen4ExpAccelUp {
 		// Side by side along the columns, as the serving ones lie.
 		let brief: Launch? = !warm || !several ? nil : together?.prepare(
 			template: [("K", k), ("W", w), ("MT", tile.rows), ("NT", tile.columns), ("TOGETHER", tile.together), ("PROBE", 0), ("ALL", 0)],
-			grid: (32 * Qwen4ExpHCFront.Warm.groups, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[0], [0]], outputDTypes: [.bfloat16, .bfloat16])
+			grid: (32 * Qwen4ExpHCFront.Warm.groups, 1, 1), threadGroup: (32, 1, 1), outputShapes: [[1], [1]], outputDTypes: [.bfloat16, .bfloat16])
 		return Plan(
 			width: w, single: single, tile: tile, rows: own, main: main(), probe: main(probe: 1), all: main(all: 1), tables: tables, brief: brief)
 	}
@@ -366,7 +374,8 @@ enum Qwen4ExpAccelUp {
 
 	/// At load check both halves, including the accumulator's fragment order and the slice used for the bound.
 	private static func shortLayout() -> Bool {
-		(try? withError { fault -> Bool in
+		guard Qwen4ExpAccelQ8.checkNearest(16, 32, 64, fragments: true) else { return false }
+		return (try? withError { fault -> Bool in
 			let probe = MLXFast.metalKernel(
 				name: "qwen4_accel_up_near_layout", inputNames: ["marker", "pad"], outputNames: ["checked"], source: #"""
 constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -429,6 +438,16 @@ checked[lane] = marker[lane];
 		("if (lane < uint(MT * NT / 16) && m >= from) {", "if (keep && lane < uint(MT * NT / 16) && m >= from) {"),
 		("if (t >= from) injection", "if (keep && t >= from) injection"),
 	]
+	/// The tiles of `groups` in the place of eight a threadgroup, `blocks` for every 32 outputs.
+	private static func dealtKernel(_ groups: Qwen4ExpCoreDeal.Groups, blocks: Int) -> MLXFast.MLXFastKernel? {
+		shortKernel("_dealt\(groups.count)", [
+			("const uint bx = ", groups.text(own: "own_tile") + "const uint bx = "),
+			("const uint from = (bx * tall + own_tile % tall) * uint(MT)", "const uint from = (at % \(blocks)u) * uint(MT)"),
+			("const uint n0 = (by * (beside ? 2u : 1u) + own_tile / tall) * uint(NT);", "const uint n0 = (at / \(blocks)u) * uint(NT);"),
+			("gates_[MT * NT * TOGETHER];", "gates_[MT * NT * \(groups.most)];"),
+			("open_[MT * NT * TOGETHER];", "open_[MT * NT * \(groups.most)];"),
+		])
+	}
 	private static func shortKernel(_ name: String, _ more: [(String, String)]) -> MLXFast.MLXFastKernel? {
 		guard let source = togetherTwoSource.flatMap({ Qwen4ExpWideWindows.edited($0, shortEdits + more) }) else { return nil }
 		return MLXFast.metalKernel(

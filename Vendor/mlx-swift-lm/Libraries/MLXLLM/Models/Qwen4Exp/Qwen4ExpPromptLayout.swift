@@ -64,6 +64,7 @@ enum Qwen4ExpPromptLayout {
 		init() {}
 	}
 	@TaskLocal private static var comparison: Comparison?
+	static var isComparing: Bool { comparison != nil }
 	static func checking(_ test: Comparison, _ body: () -> [MLXArray]) -> [MLXArray] {
 		$comparison.withValue(test, operation: body)
 	}
@@ -323,7 +324,7 @@ if (part == 0) {
 		name: "pt_dnq", inputNames: ["x", "w", "scales", "biases", "iw", "iscales", "ibiases"], outputNames: ["part", "raw"],
 		source: text_dnq, header: Qwen4ExpHCPrefillNax.header + Qwen4ExpHCPrefillDown.loaderHeader + loader16, ensureRowContiguous: true, mathMode: .safe)
 
-	private static let text_dnq = #"""
+	static let text_dnq = #"""
 constexpr int BKP = 64 + 8;
 constexpr int NC = 32;
 constexpr int TS = NC * BKP;

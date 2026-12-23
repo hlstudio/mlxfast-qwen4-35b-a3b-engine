@@ -5414,15 +5414,20 @@ else {
 		let (inv, eps) = decodeConstants(hidden: 2048, eps: mixer.hcNorm.eps, short: false)
 		let arrays: Qwen4ExpRoundArrays? = override == nil ? Qwen4ExpRoundArrays.open : nil
 		let stream: Qwen4ExpRoundArrays.Slot? = arrays?.stream(of: mixer)
+		// The mixer before may have left its residual to this one, or this one leaves its own to the next (`Qwen4ExpLateResidual`).
+		let late: Bool = override == nil && res && set.front?.leavesResidual == true
+		let early: Qwen4ExpLateResidual.Parts? = late ? Qwen4ExpLateResidual.take(hyper) : nil
+		let leaves: Bool = late && early == nil && Qwen4ExpLateResidual.leaves
 		if let front = set.front, let tiles = set.tiles,
 			let f = front(
-				[hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
+				[early?.hyper ?? hyper, pending?.branch ?? hyper, pending?.inject ?? hyper, mixer.hcNorm.weight, eps, inv], residual: res,
 				down: [downW.weight, downW.scales, db], injection: [injW.weight, injW.scales, ib],
-				round: arrays.flatMap { a in stream.map { (arrays: a, stream: $0) } }),
+				round: arrays.flatMap { a in stream.map { (arrays: a, stream: $0) } }, first: early.map { [$0.branch, $0.inject] } ?? [], leaves: leaves),
 			let u = tiles.late(
 				[f.combined, plan.up.weight, plan.up.scales, ub, f.normed],
 				rows: front.warmed(f.rows, f.combined) { tiles.warm($0, [plan.up.weight, plan.up.scales, ub]) })
 		{
+			if leaves, let pending { return (Qwen4ExpLateResidual.hold(hyper, pending.branch, pending.inject), u[0], u[1]) }
 			return (res ? f.hidden : hyper, u[0], u[1])
 		}
 		if set.lateOnly, set.front != nil { return nil }
@@ -5441,8 +5446,9 @@ else {
 			return (res ? n[0] : hyper, u[0], u[1])
 		}
 		if set.lateOnly { return nil }
-		let p = set.down?(down) ?? set.proj(down)
+		var p = set.down?(down) ?? set.proj(down)
 		guard p.count == expected else { return nil }
+		p[0] = Qwen4ExpFetchAhead.beside(p[0], .down)
 		var up = [p[0], plan.up.weight, plan.up.scales, ub, n[1], p[1]]
 		if set.sums { up.append(p[2]) }
 		let u = set.tiles?(up) ?? set.lift?(up) ?? set.up(up)
@@ -5555,6 +5561,45 @@ else {
 				try error.check()
 				if let j = enough.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) input \(j): the allowance is too small"; return false }
 				if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) input \(j) differs"; return false }
+			}
+			return true
+		}
+		return same == true ? nil : fault
+	}
+
+	/// Load only: a mixer that leaves its residual out and one that forms two against the launches that write each, bit for bit, on every mixer.
+	private static func lateFault(
+		_ front: Qwen4ExpHCFront.Plan, mixers: [Qwen4ExpGatedResidual], inputs: [MLXArray], branch: MLXArray, inject: MLXArray
+	) -> String? {
+		guard front.leavesResidual,
+			let sample = mixers.lazy.compactMap({ $0.blockInjectWeight as? QuantizedLinear }).first else { return "no launches" }
+		var fault = "a launch failed"
+		let same = try? withError { error -> Bool in
+			let turned: MLXArray = contiguous((branch.asType(.float32) * Float(-0.37)).asType(.bfloat16)), gates: MLXArray = contiguous(inject[0..., 0..., .stride(by: -1)])
+			for (i, m) in mixers.enumerated() {
+				let side = m.blockInjectWeight as? QuantizedLinear ?? sample
+				guard let q = m.inputMixWeightDown as? QuantizedLinear, let b = q.biases, let sb = side.biases else { return false }
+				let (inv, eps) = decodeConstants(hidden: 2048, eps: m.hcNorm.eps, short: false)
+				let bank = [q.weight, q.scales, b], injection = [side.weight, side.scales, sb], rest = [m.hcNorm.weight, eps, inv]
+				var equal = [MLXArray]()
+				for x in inputs {
+					guard let between = wideInjected(hyper: x, branch: branch, injection: inject),
+						let one = front([x, branch, inject] + rest, residual: true, down: bank, injection: injection),
+						let two = front([between, turned, gates] + rest, residual: true, down: bank, injection: injection) else { return false }
+					equal.append(arrayEqual(between.view(dtype: .uint16), one.hidden.view(dtype: .uint16)))
+					equal.append(arrayEqual(between.view(dtype: .uint16), Qwen4ExpLateResidual.formed(x, branch, inject).view(dtype: .uint16)))
+					guard let a = front([x, branch, inject] + rest, residual: true, down: bank, injection: injection, leaves: true),
+						let c = front([x, turned, gates] + rest, residual: true, down: bank, injection: injection, first: [branch, inject]) else { return false }
+					equal.append(arrayEqual(two.hidden.view(dtype: .uint16), c.hidden.view(dtype: .uint16)))
+					for (u, v) in [(one, a), (two, c)] {
+						equal.append(arrayEqual(u.normed.view(dtype: .uint16), v.normed.view(dtype: .uint16)))
+						equal.append(arrayEqual(u.combined[0..., 0..., 256 ..< 260].view(dtype: .uint16), v.combined[0..., 0..., 256 ..< 260].view(dtype: .uint16)))
+						for (p, r) in zip(u.rows, v.rows) { equal.append(arrayEqual(p.view(dtype: p.dtype == .bfloat16 ? .uint16 : .uint32), r.view(dtype: p.dtype == .bfloat16 ? .uint16 : .uint32))) }
+					}
+				}
+				try checkedEval(equal)
+				try error.check()
+				if let j = equal.firstIndex(where: { !$0.item(Bool.self) }) { fault = "mixer \(i) value \(j) differs"; return false }
 			}
 			return true
 		}
@@ -6215,6 +6260,16 @@ else {
 				Qwen4ExpAccelUp.say("W=\(w): short turns " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
 				if fault == nil { chosen?.set.tiles = tiles }
 			}
+			if let base = chosen, base.set.front?.form == .runs, let tiles = base.set.tiles?.dealt(),
+				let plain = passed.first(where: { !$0.set.sums })?.set.up
+			{
+				var set = base.set
+				set.tiles = tiles
+				set.lateOnly = true
+				let fault = tiles.differs(banked, inputs: samples.map { $0.0 }, reference: plain) ?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				Qwen4ExpAccelUp.say("W=\(w): a whole number of threadgroups a core " + (fault.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+				if fault == nil { chosen?.set.tiles = tiles }
+			}
 			// The opening round has no matrix-unit up. Its sets race once more, all mixers chained, and each set with a fragment down launch also
 			// with the unrolled one in 3x1 tiles.
 			if wideHCChained, wideHCMode == "race", WideDown.unrolledEnabled, w == 24, let matrix, let picked = chosen, picked.set.tiles == nil {
@@ -6247,9 +6302,13 @@ else {
 			if w == 104 || w == 128 {
 				let shapes: [(name: String, rows: Int, make: (Qwen4ExpHCFront.Plan) -> Qwen4ExpHCFront.Plan?)] = [
 					("tiles 1x2", 104, Qwen4ExpHCFront.columnTiles),
+					("joined runs", 104, Qwen4ExpHCFront.joinedRuns),
 					("joined runs", 128, Qwen4ExpHCFront.joinedRuns),
 					("short turns", 104, Qwen4ExpHCFront.shortTurns),
 					("short turns", 128, Qwen4ExpHCFront.shortTurns),
+					("products ahead of allowances", 104, Qwen4ExpHCFront.ordered),
+					("products ahead of allowances", 128, Qwen4ExpHCFront.ordered),
+					("allowances within the products", 128, Qwen4ExpHCFront.within),
 				]
 				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
 				for shape in shapes where shape.rows == w {
@@ -6275,6 +6334,20 @@ else {
 					}, "\(banked.count) mixers")
 				}
 			}
+			// The closings with scale and bias of four steps in one read: as they stand and with the forms above that passed, which is how they serve.
+			if w == 104 || w == 128, let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.pairedReads(front) {
+				var set = base
+				set.front = next
+				set.lateOnly = true
+				let probeInputs = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				func fault() -> String? {
+					frontFault(next, base, mixers: banked, inputs: probeInputs, branch: samples[0].1, inject: samples[0].2)
+						?? (exact(set) == nil ? "the whole mixer differs" : nil)
+				}
+				let wrong: String? = fault() ?? Qwen4ExpSpread.Form.settled(next.spread, at: w) { fault() }
+				if wrong == nil { chosen?.set.front = next }
+				Qwen4ExpHCFront.say("W=\(w): closing with paired reads " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+			}
 			// The same launches with the code of each brought in beside the one ahead of it, last: once as they stand and once with the forms above that
 			// passed, which is how they serve.
 			if let base = chosen?.set, let front = base.front, let next = Qwen4ExpHCFront.warmed(front), let tiles = base.tiles?.warmed(),
@@ -6296,6 +6369,15 @@ else {
 					chosen?.set.tiles = tiles
 				}
 				Qwen4ExpHCFront.say("W=\(w): warm code " + (wrong.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers, serves"))
+			}
+			// Last, with the closings as they will serve.
+			if Qwen4ExpLateResidual.enabled, w == 104 || w == 128, let front = chosen?.set.front, let next = Qwen4ExpHCFront.withLate(front) {
+				let given: [MLXArray] = [samples[0].0] + Qwen4ExpHCFront.probes(w)
+				let found: String? = Qwen4ExpSpread.Form.settled(next.spread, at: w) {
+					lateFault(next, mixers: banked, inputs: given, branch: samples[0].1, inject: samples[0].2)
+				}
+				Qwen4ExpHCFront.say("W=\(w): residual left to the next mixer " + (found.map { "not used, " + $0 } ?? "bit-exact on \(banked.count) mixers"))
+				if found == nil { chosen?.set.front = next }
 			}
 			launchCacheLock.withLock { wideHCSets[w] = chosen?.set }
 			FileHandle.standardError.write(Data("[qwen4-wide-hc] W=\(w): \(report.joined(separator: ", ")) -> \(chosen.map { "\($0.name) ENABLED" } ?? "off")\n".utf8))

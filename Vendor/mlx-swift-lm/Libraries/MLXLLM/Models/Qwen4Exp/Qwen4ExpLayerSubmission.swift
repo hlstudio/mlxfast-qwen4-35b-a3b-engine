@@ -26,6 +26,11 @@ enum Qwen4ExpLayerSubmission {
 	/// evaluation order only, never the arithmetic.
 	static let everyFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY"
 
+	/// What a decided round drops is kept until the next one is handed over (`CBv2MTPGapReorder`), so the next one made its states anew although blocks of
+	/// their size lay there: those the decided round had started from. A round that waits for the GPU frees them at its first wait.
+	/// `DARKBLOOM_QWEN4_FREE_EARLY=0`: behind the round, as before.
+	static let freesEarly = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_FREE_EARLY")
+
 	static func every(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
 		guard let raw = environment[everyFlag]?.trimmingCharacters(in: .whitespacesAndNewlines),
 			let value = Int(raw), value >= 1
@@ -83,8 +88,14 @@ enum Qwen4ExpLayerSubmission {
 		// `DARKBLOOM_QWEN4_WIDE_FIRST_FOUR=<layers>` (default 2, 0: none).
 		private static let shortLayers =
 			Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_FIRST_FOUR"].flatMap { Int($0) } ?? 2
-		private static let openingOperations =
-			Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_OPEN_EIGHT"] != "0" ? 8 : 4
+		/// Eight in submission 8186082a-459f-467f-99d1-cf1831cec9a2 (patternrecognition9-del), here twelve at 24 and 104 rows and 24 at 128: twelve are
+		/// faster than eight and 24 faster than twelve on rounds of 128 rows; 16 and more are slower than 12 on rounds of 24 and 104.
+		/// `DARKBLOOM_QWEN4_WIDE_OPEN_EIGHT=0`: four. `DARKBLOOM_QWEN4_WIDE_OPEN_OPERATIONS=<n>`: n at every width.
+		private static let openingSet = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_OPEN_OPERATIONS"].flatMap { Int($0) }.map { max(1, $0) }
+		private static func openingOperations(_ rows: Int) -> Int {
+			if let openingSet { return openingSet }
+			return Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WIDE_OPEN_EIGHT"] == "0" ? 4 : (rows == 128 ? 24 : 12)
+		}
 		private var shortSubmissions = 0
 
 		// Rounds of 104 and 128 rows: a buffer is free again only once its command buffer is done, and the host runs far ahead of the GPU. So it can
@@ -105,16 +116,19 @@ enum Qwen4ExpLayerSubmission {
 		private static let freeByWidth: [Int: Int] = {
 			let key = "DARKBLOOM_QWEN4_WIDE_PACE_FREE"
 			let env = Qwen4ExpEnvironment.snapshot
-			let wide = env[key].flatMap { Int($0) } ?? 1
+			// None at 128 rows either: a score 0.038 ± 0.013 percent higher than with one, as measured on rounds that leave residuals to the next mixer.
+			let wide = env[key].flatMap { Int($0) } ?? 0
 			var byWidth = [Int: Int]()
 			for width in [24, 104, 128] {
 				let override = env[key + "_\(width)"].flatMap { Int($0) }
-				byWidth[width] = max(0, override ?? (width == 24 ? 4 : (width == 104 && env[key] == nil ? 0 : wide)))
+				byWidth[width] = max(0, override ?? (width == 24 ? 4 : wide))
 			}
 			return byWidth
 		}()
 		private let freeLayers: Int
 		private var ahead: [MLXArray] = []
+		/// Runs once, in front of the first wait: the host has time there.
+		var beforeFirstWait: (() -> Void)?
 		private let paced: Bool
 		private var failed = false
 		private var verifyLayersLeft: Int
@@ -196,7 +210,7 @@ enum Qwen4ExpLayerSubmission {
 						sequenceWidth == 24 || sequenceWidth == 104 || sequenceWidth == 128
 					{
 						shortSubmissions += 1
-						GPU.withCommandBufferLimits(.init(operations: Self.openingOperations, megabytes: 1 << 20)) {
+						GPU.withCommandBufferLimits(.init(operations: Self.openingOperations(sequenceWidth), megabytes: 1 << 20)) {
 							asyncEval([hidden])
 						}
 					} else {
@@ -213,13 +227,17 @@ enum Qwen4ExpLayerSubmission {
 				gaveUp(error)
 				return false
 			}
-			if verifyLayersLeft > 0 {
+			if verifyLayersLeft > 0 || paced && isLast && freeLayers == 0 {
 				recent = (recent.1, recent.2, recent.3, hidden)
 			}
 			if paced && (verifyLayersLeft > 0 || freeLayers == 0) {
 				ahead.append(hidden)
 				// Submitted already, so this only waits.
 				if ahead.count > Self.pace, verifyLayersLeft >= freeLayers {
+						if let run = beforeFirstWait {
+							beforeFirstWait = nil
+							run()
+						}
 					let done = ahead.removeFirst()
 					do {
 						try withError { error in

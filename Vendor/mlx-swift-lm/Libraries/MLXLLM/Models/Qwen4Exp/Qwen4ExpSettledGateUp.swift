@@ -47,6 +47,7 @@ enum Qwen4ExpSettledGateUp {
 	struct Plan {
 		let w: Int
 		fileprivate let rows: Launch, product: Launch
+		fileprivate let rowCount: Int
 		fileprivate let tables: Table
 
 		func table(_ w: MLXArray, _ s: MLXArray, _ b: MLXArray) -> [MLXArray]? { Bank.key(w, s, b).flatMap { tables[$0] } }
@@ -62,37 +63,72 @@ enum Qwen4ExpSettledGateUp {
 		func prep(_ x: MLXArray) -> [MLXArray]? {
 			guard x.dtype == .bfloat16, x.size == w * k else { return nil }
 			let r = rows([x])
-			return r.count == 5 ? r : nil
+			return r.count == rowCount ? r : nil
 		}
 
 		/// `ready`: what `prep` made of `x`.
 		func apply(ready r: [MLXArray], _ a: [MLXArray], bound: [MLXArray]? = nil) -> [MLXArray]? {
-			guard r.count == 5, a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3 else { return nil }
+			guard r.count == rowCount, a.count >= 10, let t = bound ?? table(a[1], a[2], a[3]), t.count == 3 else { return nil }
 			Qwen4ExpServedLog.note(.q8, "settled, shared expert's gate and up", (k, n, w))
-			let y = product([r[0], r[1], r[2]] + t + [r[3], r[4], a[0], a[7], a[8], a[9]])
+			var inputs = [r[0], r[1], r[2]] + t
+			inputs.append(contentsOf: r.dropFirst(3))
+			inputs.append(contentsOf: [a[0], a[7], a[8], a[9]])
+			let y = product(inputs)
 			return y.count == 2 ? y : nil
 		}
 	}
 
+	/// A repair reads eight unchanged bf16 values from xp, in the same order as the rows pass.
+	/// Form their sum there too, keeping the rows pass's sum for the bound but dropping its store.
+	/// Only the long list uses the range flags to choose between two ways of reading the codes.
+	private static func octetTexts(_ product: String) -> (String, String)? {
+		var rows = [("sp[m * uint(K / 8) + j] = s;", "")]
+		let pair = "const float4 e = float4(as_type<bfloat4>(xw[i].xy)), f = float4(as_type<bfloat4>(xw[i].zw));"
+		let sum = " sm[i] = ((((((e.x + e.y) + e.z) + e.w) + f.x) + f.y) + f.z) + f.w;"
+		var edits = [("auto sp=sp0+r0*256u;", ""), (pair, pair + sum)]
+		rows.append(("const bool odd = simd_any(!inside);", ""))
+		rows.append(("if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;", ""))
+		edits.append(("auto wild=wild0+r0*8u;", ""))
+		edits.append(("const device float* m_ = sp + m * uint(K / 8) + lane;", ""))
+		edits.append(("sm[i] = m_[i * 32];", ""))
+		guard let r = Qwen4ExpWideWindows.edited(rowsSource, rows),
+			let p = Qwen4ExpWideWindows.edited(product, edits) else { return nil }
+		return (r, p)
+	}
+
 	/// `tile`: its rows.
-	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), short: Bool = false, text: String? = nil) -> Plan? {
+	static func makePlan(w: Int, tables: Table, tile: Int = 16, steps: Int = Qwen4ExpSettledQ8.roundingSteps(), short: Bool = false, text: String? = nil, octets: Bool = false) -> Plan? {
 		guard w % 8 == 0, tile == 16 || (!short && tile == 24), let base = Qwen4ExpExpertFront.wideGroupedHeader() else { return nil }
 		let across = (w + tile - 1) / tile, padded = across * tile, packs = Qwen4ExpAffineQMV.packsPerThread(inputDim: k, outputDim: 1, bits: 8)
-		let header = short ? base.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
-			.replacingOccurrences(of: "  U operator()(U x)", with: "  [[clang::always_inline]] U operator()(U x)") + "\n#define SHORT_LIST 1\n" : base
+		let header = short || octets ? base.replacingOccurrences(of: "\ninline ", with: "\n[[clang::always_inline]] inline ")
+			.replacingOccurrences(of: "  U operator()(U x)", with: "  [[clang::always_inline]] U operator()(U x)") + (short ? "\n#define SHORT_LIST 1\n" : "") : base
+		var rowText = rowsSource, productText = text ?? productSource
+		var outputs = ["xp", "gx", "lim", "sp", "wild"]
+		var shapes = [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]]
+		var types: [DType] = [.bfloat16, .float32, .bfloat16, .float32, .uint8]
+		var inputs = ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"]
+		let suffix = octets ? "_octets" : ""
+		if octets {
+			guard short, let both = octetTexts(productText) else { return nil }
+			(rowText, productText) = both
+			let end = 5
+			outputs.removeSubrange(3 ..< end)
+			shapes.removeSubrange(3 ..< end)
+			types.removeSubrange(3 ..< end)
+			inputs.removeSubrange(6 ..< end + 3)
+		}
 		return Plan(
 			w: w,
 			rows: MLXFast.metalKernel(
-				name: "qwen4_settled_gate_up_rows", inputNames: ["x"], outputNames: ["xp", "gx", "lim", "sp", "wild"], source: rowsSource,
+				name: "qwen4_settled_gate_up_rows" + suffix, inputNames: ["x"], outputNames: outputs, source: rowText,
 				header: "using namespace metal;\n", ensureRowContiguous: true
 			).prepare(
 				template: [("K", k), ("W", w), ("R", tile), ("STEPS", steps)], grid: (k / 8, padded, 1), threadGroup: (k / 8, 1, 1),
-				outputShapes: [[padded * k], [padded * 32], [padded * 128], [padded * 256], [padded * 8]],
-				outputDTypes: [.bfloat16, .float32, .bfloat16, .float32, .uint8]),
+				outputShapes: shapes, outputDTypes: types),
 			product: MLXFast.metalKernel(
-				name: (short ? "qwen4_settled_gate_up_whole_short" : "qwen4_settled_gate_up_whole") + (text == nil ? "" : "_near"),
-				inputNames: ["xp0", "gx0", "lim0", "cs", "co", "caps", "sp0", "wild0", "x", "w_l", "s_l", "b_l"], outputNames: ["act", "yl"],
-				source: text ?? productSource,
+				name: (short ? "qwen4_settled_gate_up_whole_short" : "qwen4_settled_gate_up_whole") + (text == nil ? "" : "_near") + suffix,
+				inputNames: inputs, outputNames: ["act", "yl"],
+				source: productText,
 				header: header + "\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
 					+ "using namespace metal;\nusing namespace mpp::tensor_ops;\n",
 				ensureRowContiguous: true
@@ -100,7 +136,7 @@ enum Qwen4ExpSettledGateUp {
 				template: [("K", k), ("N", n), ("W", tile), ("ROWS", w), ("PACKS", packs)],
 				grid: (128 * across, n / 16 + (w + 4 * across - 1) / (4 * across), 1), threadGroup: (128, 1, 1),
 				outputShapes: [[1, w, 512], [1, w, 1]], outputDTypes: [.bfloat16, .bfloat16]),
-			tables: tables)
+			rowCount: outputs.count, tables: tables)
 	}
 
 	// MARK: Tables and checks, at load
@@ -190,7 +226,24 @@ enum Qwen4ExpSettledGateUp {
 			say("W=\(w): short list \(compact == nil ? "unavailable" : "bit-exact on all layers")")
 		}
 		if other != nil { say("W=\(w): short turns \(last == nil || compact == nil ? "not used" : "bit-exact on all layers, serves")") }
-		return compact == nil ? plan : last ?? compact
+		let prior = compact.map { last ?? $0 } ?? plan
+		guard w == 128, compact != nil, last != nil, Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_SHARED_OCTETS_128") else { return prior }
+		let checked = try? withError { fault -> Plan? in
+			guard let test = makePlan(w: w, tables: tables, tile: tile, short: true, text: other, octets: true) else { return nil }
+			for bank in fronts {
+				for x in kinds {
+					let a = [x] + bank
+					guard let r = prior.prep(x), let s = test.prep(x),
+						let old = prior.apply(ready: r, a), let new = test.apply(ready: s, a) else { return nil }
+					let kept = Array(r.prefix(3))
+					guard try Qwen4ExpWideWindows.bitEqual(kept + old, s + new) else { return nil }
+					try fault.check()
+				}
+			}
+			return test
+		}
+		say("W=\(w): octet sums in the loop \(checked == nil ? "not used" : "bit-exact on all layers, serves")")
+		return checked ?? prior
 	}
 
 	/// Whether two bf16 arrays have the same bits, or NaN in the same places.
@@ -337,7 +390,8 @@ if (lane == 0u) wild[m * uint(K / 256) + i] = odd ? 1 : 0;
 
 	/// The shared pair has 16 columns. Both inputs have 16 elements per lane, the result has two quartets.
 	private static func shortLayout() -> Bool {
-		(try? withError { fault -> Bool in
+		guard Qwen4ExpAccelQ8.checkNearest(16, 16, 32, fragments: true) else { return false }
+		return (try? withError { fault -> Bool in
 			let probe = MLXFast.metalKernel(
 				name: "qwen4_shared_near_layout", inputNames: ["marker"], outputNames: ["checked"], source: #"""
 constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);

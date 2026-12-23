@@ -1702,6 +1702,21 @@ extension Qwen4ExpTextModel {
 extension Qwen35GatedDeltaNet {
 	typealias PairedProjection = (qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray)
 
+	/// `projectInputs` with the array its four results are slices of; nil where the fused projection is not the one it would use.
+	func projectInputsRow(_ x: MLXArray) -> (parts: PairedProjection, row: MLXArray)? {
+		guard qkNormalization == .qwen4L2, x.ndim == 3, x.dim(0) == 1, keyDim == 2048, valueDim == 4096, numVHeads == 32, headVDim == 128,
+			prepareFusedInputProjection(), let fused = Qwen4ExpGDNWideSplit.fusedInput(self)
+		else { return nil }
+		let narrow: MLXArray? = qwen4NarrowTile ? Qwen4ExpNarrowProjection.apply(fused, x, role: .inProjection) : nil
+		let row: MLXArray = narrow ?? Qwen4ExpAffineQMM.apply(fused, x, tile: qwen4Tile ? true : nil)
+		guard row.ndim == 3, row.dim(2) == 12_352 else { return nil }
+		let qkv: MLXArray = row[0..., 0..., 0 ..< 8192], late: MLXArray = row[0..., 0..., 8192 ..< 12_288]
+		let b: MLXArray = row[0..., 0..., 12_288 ..< 12_320], a: MLXArray = row[0..., 0..., 12_320 ..< 12_352]
+		let z: MLXArray = late.reshaped(1, x.dim(1), 32, 128)
+		let parts: PairedProjection = (qkv: qkv, z: z, b: b, a: a)
+		return (parts: parts, row: row)
+	}
+
 	/// Each window's input projection, and both as the one array they share.
 	func pairedInputs(_ first: MLXArray, _ second: MLXArray)
 		-> (PairedProjection, PairedProjection, both: PairedProjection)?
@@ -1791,7 +1806,8 @@ extension Qwen35GatedDeltaNet {
 			self.projectInputs($0, B: B, S: S).qkv
 		}
 		let apart = projected == nil ? projectInputsApart(projectionInput) : nil
-		let (qkv, z, b, a) = projected ?? apart?.whole ?? projectInputs(projectionInput, B: B, S: S)
+		let whole = projected == nil && apart == nil && Qwen4ExpGDNWideSplit.readsRow(S) ? projectInputsRow(projectionInput) : nil
+		let (qkv, z, b, a) = projected ?? apart?.whole ?? whole?.parts ?? projectInputs(projectionInput, B: B, S: S)
 		// q/k/v, a and b are row views of the fused projection only on this path.
 		// Checked only with the fixed layout asked for: otherwise no extra host work per call.
 		let fusedLayout = Qwen4ExpGDNPackedWindow.fixedLayoutEnabled
@@ -1832,7 +1848,7 @@ extension Qwen35GatedDeltaNet {
 		var wideSums: MLXArray?
 		if fused == nil, vec,
 			let wide = Qwen4ExpGDNDeferred.wideStep(
-				self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf(), apart: apart?.channels, verifying: true)
+				self, qkv: qkv, z: z, a: a, b: b, convState: convState, ssm: ssmOf(), apart: apart?.channels, verifying: true, row: whole?.row)
 		{
 			fused = wide.step
 			wideSums = wide.normedSums

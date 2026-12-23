@@ -354,13 +354,13 @@ enum Qwen4ExpAccelQ8 {
 	/// The GDN input projection in its parts, `checking` also before they were compared. `late`: the last part, recomputed later.
 	static func apart(
 		_ q: QuantizedLinear, _ biases: MLXArray, _ x: MLXArray, k: Int, n: Int, checking: Bool
-	) -> (parts: [MLXArray], late: Late?)? {
+	) -> (parts: [MLXArray], late: Late?, front: MLXArray?)? {
 		guard partsEnabled, n == 12_352, checking || lock.withLock({ partsServed.contains(x.dim(1)) }) else { return nil }
-		if let y = Qwen4ExpSettledQ8.apart(q, biases, x, k: k, n: n, checking: checking) { return (y.parts, lateEnabled ? y.late : nil) }
+		if let y = Qwen4ExpSettledQ8.apart(q, biases, x, k: k, n: n, checking: checking) { return (y.parts, lateEnabled ? y.late : nil, y.front) }
 		guard let (site, plan) = find(q, biases, x, k: k, n: n),
 			let y = plan.apart(x, site.table, nil, lastFirst: !lateEnabled) else { return nil }
 		Qwen4ExpServedLog.note(.q8, "matrix units, in parts", (k, n, x.dim(1)))
-		return (y.parts, lateEnabled ? y.late : nil)
+		return (y.parts, lateEnabled ? y.late : nil, nil)
 	}
 
 	/// The attention query and its gate apart, with the launches beside them. The caller has compared them (`SplitQSA`). No `late`: the gate
@@ -883,6 +883,8 @@ for (uint16_t j = 0; j < C; ++j) {
 	static let nearest32 = checkNearest(16, 32, 32) && checkNearest(24, 16, 32)
 	/// The same for bf16 with bf16.
 	static let nearestHalves = checkNearest(16, 32, 32, halves: true)
+	/// The same for the texts that fill the operands' registers themselves, the codes as FP16 numbers, in the shapes of 32 columns they share.
+	static let nearestFragments = checkNearest(16, 32, 32, fragments: true) && checkNearest(32, 16, 32, fragments: true)
 	/// What the rows pass of the mixers' up projection charges for each loss: half a spacing, or a whole one where the units fail the check
 	/// or with `DARKBLOOM_QWEN4_HC_UP_HALF_LOSS=0`. `upLoss`: the same for Metal.
 	static let halfUpLoss = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UP_HALF_LOSS") && nearest64
@@ -894,28 +896,16 @@ for (uint16_t j = 0; j < C; ++j) {
 	/// Half of the tiles have rows of two inputs other than 0. Those leave one rounding in any order, so the result must be the exact sum
 	/// rounded to nearest; cutting off would give another number in half of the cases. The others have one large input and many at or beside half
 	/// a spacing of the sum, all pulling one way: they must stay within the half count.
-	/// `halves`: the codes as bf16, which holds them, in place of int8. `nibbles`: codes of four bits.
-	static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1, halves: Bool = false, nibbles: Bool = false) -> Bool {
+	/// `halves`: the codes as bf16, which holds them, in place of int8. `nibbles`: codes of four bits. `fragments`: the operands in registers, bf16
+	/// and FP16, which holds the codes too; 64 columns in two halves, the second added to the first, as those texts do. `filled`: the text fills the
+	/// left operand in registers and takes the codes from their array, which is another function of the library.
+	static func checkNearest(_ mt: Int, _ nt: Int, _ columns: Int, _ groups: Int = 1, halves: Bool = false, nibbles: Bool = false,
+		fragments: Bool = false, filled: Bool = false) -> Bool {
 		(try? withError { fault -> Bool in
+			guard !filled || nibbles, let source = Qwen4ExpWideWindows.edited(fragments ? nearestInRegisters : nearestFromArrays, filled ? nearestFilled : []) else { return false }
 			let test = MLXFast.metalKernel(
-				name: "qwen4_accel_nearest_check" + (halves ? "_halves" : "") + (nibbles ? "_4" : ""), inputNames: ["x", "w"], outputNames: ["values"], source: """
-const uint r = threadgroup_position_in_grid.x, m = r * uint(MT), n = r * uint(NT);
-tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(x) + m * uint(D), dextents<int32_t, 2>(D, MT));
-#if NIBBLES
-tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint8_t*>(w) + n * uint(D) / 2u, dextents<int32_t, 2>(D, NT));
-#else
-tensor<device CODE, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device CODE*>(w) + n * uint(D), dextents<int32_t, 2>(D, NT));
-#endif
-constexpr auto d = matmul2d_descriptor(MT, NT, D, false, true, false, matmul2d_descriptor::mode::multiply);
-matmul2d<d, execution_simdgroups<SG>> op;
-auto a = L.template slice<D, MT>(0, 0); auto b = Y.template slice<D, NT>(0, 0);
-auto y = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
-op.run(a, b, y);
-for (uint16_t j = 0; j < y.get_capacity(); ++j) if (y.is_valid_element(j)) {
-  const auto at = y.get_multidimensional_index(j);
-  values[(m + uint(at[1])) * uint(NT) + uint(at[0])] = y[j];
-}
-""", header: header(false) + "\n#define CODE \(halves ? "bfloat" : "int8_t")\n#define NIBBLES \(nibbles ? 1 : 0)\n", ensureRowContiguous: true)
+				name: "qwen4_accel_nearest_check" + (halves ? "_halves" : "") + (nibbles ? "_4" : "") + (fragments ? "_fragments" : "") + (filled ? "_filled" : ""),
+				inputNames: ["x", "w"], outputNames: ["values"], source: source, header: header(false) + "\n#define CODE \(halves ? "bfloat" : "int8_t")\n#define NIBBLES \(nibbles ? 1 : 0)\n", ensureRowContiguous: true)
 			let tiles = 64, rows = tiles * mt
 			var seed: UInt32 = 79
 			func next(_ n: Int) -> Int { seed = seed &* 1_664_525 &+ 1_013_904_223; return Int(seed >> 8) % n }
@@ -966,6 +956,60 @@ for (uint16_t j = 0; j < y.get_capacity(); ++j) if (y.is_valid_element(j)) {
 			return telling > rows * nt / 16
 		}) ?? false
 	}
+
+	private static let nearestFromArrays = """
+const uint r = threadgroup_position_in_grid.x, m = r * uint(MT), n = r * uint(NT);
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> L(const_cast<device bfloat*>(x) + m * uint(D), dextents<int32_t, 2>(D, MT));
+#if NIBBLES
+tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> Y((device uchar*)const_cast<device uint8_t*>(w) + n * uint(D) / 2u, dextents<int32_t, 2>(D, NT));
+#else
+tensor<device CODE, dextents<int32_t, 2>, tensor_inline> Y(const_cast<device CODE*>(w) + n * uint(D), dextents<int32_t, 2>(D, NT));
+#endif
+constexpr auto d = matmul2d_descriptor(MT, NT, D, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<d, execution_simdgroups<SG>> op;
+auto a = L.template slice<D, MT>(0, 0); auto b = Y.template slice<D, NT>(0, 0);
+auto y = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+op.run(a, b, y);
+for (uint16_t j = 0; j < y.get_capacity(); ++j) if (y.is_valid_element(j)) {
+  const auto at = y.get_multidimensional_index(j);
+  values[(m + uint(at[1])) * uint(NT) + uint(at[0])] = y[j];
+}
+"""
+	private static let nearestFilled: [(String, String)] = [
+		("auto a = L.template slice<D, MT>(0, 0); auto b = Y.template slice<D, NT>(0, 0);", """
+auto a = op.template get_left_input_cooperative_tensor<bfloat, uint4b_format, float>(); auto b = Y.template slice<D, NT>(0, 0);
+for (uint16_t j = 0; j < a.get_capacity(); ++j) if (a.is_valid_element(j)) {
+  const auto at = a.get_multidimensional_index(j);
+  a[j] = x[(m + uint(at[1])) * uint(D) + uint(at[0])];
+}
+"""),
+		("get_destination_cooperative_tensor<decltype(a), decltype(b), float>()", "get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, decltype(b), float>()"),
+	]
+	private static let nearestInRegisters = """
+const uint r = threadgroup_position_in_grid.x, m = r * uint(MT), n = r * uint(NT);
+constexpr auto first = matmul2d_descriptor(MT, NT, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr auto next = matmul2d_descriptor(MT, NT, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<first, execution_simdgroup> op; matmul2d<next, execution_simdgroup> add;
+auto a = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+auto b = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+auto y = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+_Pragma("clang loop unroll(full)")
+for (uint part = 0u; part < uint(D) / 32u; ++part) {
+  for (uint16_t j = 0; j < a.get_capacity(); ++j) if (a.is_valid_element(j)) {
+    const auto at = a.get_multidimensional_index(j);
+    a[j] = x[(m + uint(at[1])) * uint(D) + part * 32u + uint(at[0])];
+  }
+  for (uint16_t j = 0; j < b.get_capacity(); ++j) if (b.is_valid_element(j)) {
+    const auto at = b.get_multidimensional_index(j);
+    b[j] = half(w[(n + uint(at[1])) * uint(D) + part * 32u + uint(at[0])]);
+  }
+  if (part == 0u) op.run(a, b, y); else add.run(a, b, y);
+}
+for (uint16_t j = 0; j < y.get_capacity(); ++j) if (y.is_valid_element(j)) {
+  const auto at = y.get_multidimensional_index(j);
+  values[(m + uint(at[1])) * uint(NT) + uint(at[0])] = y[j];
+}
+"""
 
 	/// Tile rows, tile columns and SIMD groups of one product.
 	static func tile(_ w: Int) -> (Int, Int, Int) {

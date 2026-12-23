@@ -942,12 +942,18 @@ extension Qwen4ExpAccelTail {
 	/// values, allowance and order. An expert with a pair that does not fit is read from `sb_r`.
 	enum Short {
 		struct Served {
-			struct Table { let w, pairs, keys: MLXArray }
+			struct Table {
+				let w, pairs, keys: MLXArray
+				var marks: MLXArray? = nil  // `Qwen4ExpLeanFront`
+			}
 			let launch: Launch
-			let tables: [ObjectIdentifier: Table]
+			var tables: [ObjectIdentifier: Table]
+			var lean: Launch? = nil
 
-			func callAsFunction(_ args: [MLXArray], _ w: MLXArray) -> MLXArray? {
+			/// `wild`: which rows `lean` may not take as they are; without it `launch` runs.
+			func callAsFunction(_ args: [MLXArray], _ w: MLXArray, wild: MLXArray? = nil) -> MLXArray? {
 				guard let table = tables[ObjectIdentifier(w)], table.w === w else { return nil }
+				if let lean, let marks = table.marks, let wild { return lean(args + [table.pairs, marks, wild]).first }
 				return launch(args + [table.pairs, table.keys]).first
 			}
 		}
@@ -1140,7 +1146,8 @@ auto ls = op.template get_left_input_cooperative_tensor<bfloat, uint4b_format, f
 		/// Keep the selected packet order and each layer's checked table.
 		static func localPlan(_ base: Plan, staged: Bool, tickets: Bool, fixed: Bool = false) throws -> Plan? {
 			guard let held = base.short, let launch = launch(base, local: true, staged: staged, tickets: tickets, fixed: fixed),
-				try vectorWidth(local: true, fixed: fixed) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true) else { return nil }
+				try vectorWidth(local: true, fixed: fixed) == 4, Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true),
+				!fixed || Qwen4ExpAccelQ8.checkNearest(16, 16, 64, nibbles: true, filled: true) else { return nil }
 			var next = base
 			next.short = Served(launch: launch, tables: held.tables)
 			return next
