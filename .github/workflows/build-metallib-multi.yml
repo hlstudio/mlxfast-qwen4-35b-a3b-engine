@@ -1,0 +1,29 @@
+name: build-metallib-multi
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'engine commit to build metallib from'
+        required: true
+        default: '434962ee740b7efcea334c1ed9ee796ed973b229'
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: toolchain
+        run: xcodebuild -version | head -1; cmake --version | head -1; python3 --version
+      - name: build metallib
+        run: ./tools/build-mlx-metallib.sh
+      - name: show output
+        run: ls -la .build-worker/release/ | head -8; cat .build-worker/release/mlx.metallib.fingerprint
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metallib-${{ matrix.os }}
+          path: .build-worker/release/mlx.metallib*
