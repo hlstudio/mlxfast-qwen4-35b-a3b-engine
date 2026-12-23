@@ -8,7 +8,7 @@ on:
         default: '434962ee740b7efcea334c1ed9ee796ed973b229'
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
